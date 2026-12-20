@@ -233,3 +233,92 @@ fn controlled_generation_matches_cold_and_never_caches_an_abort() {
         assert_eq!(next.text, cold.text);
     }
 }
+
+#[test]
+fn restore_after_reload_matches_an_uncached_continuation() {
+    use mlex::generate::GenerationControl;
+    for model in common::registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conversation.mlexkv");
+        let control = GenerationControl {
+            cancelled: None,
+            snapshot: Some(&path),
+        };
+        let mut messages = vec![ChatMessage::user("My favorite number is 42.")];
+        let original = {
+            let session = Session::load(&model.dir).unwrap();
+            let ids = session
+                .encode_chat_with_media_full(&messages, None, Some(false))
+                .unwrap()
+                .0;
+            // Cache a real prefill. Supply the assistant text ourselves so
+            // re-encoding a sampled token cannot change the test prefix.
+            session
+                .generate_controlled(&messages, None, greedy_opts(0), control, |_| true)
+                .unwrap();
+            assert!(path.is_file(), "{} did not write a snapshot", model.repo_id);
+            ids
+        };
+        messages.push(ChatMessage::assistant("OK."));
+        messages.push(ChatMessage::user("Which number?"));
+        let session = Session::load(&model.dir).unwrap();
+        let current = session
+            .encode_chat_with_media_full(&messages, None, Some(false))
+            .unwrap()
+            .0;
+        let warm = session
+            .generate_controlled(&messages, None, greedy_opts(4), control, |_| true)
+            .unwrap();
+        // Templates may rewrite the assistant prefix after the first turn.
+        let expected = if current.starts_with(&original) {
+            original.len()
+        } else {
+            0
+        };
+        assert_eq!(warm.usage.cached_tokens, expected, "{}", model.repo_id);
+        let cold = session
+            .generate_cached(
+                &messages,
+                None,
+                GenerateOptions {
+                    prompt_cache: Some(false),
+                    ..greedy_opts(4)
+                },
+                |_| true,
+            )
+            .unwrap();
+        assert_eq!(warm.text, cold.text, "{}", model.repo_id);
+    }
+}
+
+#[test]
+fn chunked_prefill_covers_a_long_prompt() {
+    use mlex::generate::GenerationControl;
+    use std::sync::atomic::AtomicBool;
+    let Some(model) = common::registry().into_iter().next() else {
+        return;
+    };
+    let session = Session::load(&model.dir).unwrap();
+    let messages = [ChatMessage::user(format!(
+        "{}\nReply with just OK.",
+        " blue".repeat(540)
+    ))];
+    let flag = AtomicBool::new(false);
+    let control = GenerationControl {
+        cancelled: Some(&flag),
+        snapshot: None,
+    };
+    let opts = GenerateOptions {
+        prompt_cache: Some(false),
+        ..greedy_opts(1)
+    };
+    let chunked = session
+        .generate_controlled(&messages, None, opts, control, |_| true)
+        .unwrap();
+    assert!(chunked.usage.prompt_tokens > 512);
+    let cold = session
+        .generate_cached(&messages, None, opts, |_| true)
+        .unwrap();
+    assert_eq!(chunked.usage, cold.usage);
+    assert_eq!(chunked.text, cold.text);
+}

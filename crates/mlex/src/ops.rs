@@ -7,6 +7,22 @@ use crate::array::{Array, Dtype};
 use crate::error::{check, Result};
 use crate::stream::stream;
 
+/// Evaluate the retained outputs of an intermediate prefill chunk together.
+/// Dropping the logits before evaluation skips the vocabulary projection.
+pub(crate) fn eval_all<'a>(arrays: impl Iterator<Item = &'a Array>) -> Result<()> {
+    let handles: Vec<_> = arrays.map(|a| a.raw).collect();
+    if handles.is_empty() {
+        return Ok(());
+    }
+    // SAFETY: callers retain the arrays throughout this synchronous call.
+    unsafe {
+        let vector = crate::sys::mlx_vector_array_new_data(handles.as_ptr(), handles.len());
+        let status = crate::sys::mlx_eval(vector);
+        crate::sys::mlx_vector_array_free(vector);
+        check(status)
+    }
+}
+
 macro_rules! unary_op {
     ($name:ident, $ffi:ident) => {
         pub fn $name(a: &Array) -> Result<Array> {

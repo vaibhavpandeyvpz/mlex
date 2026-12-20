@@ -11,10 +11,9 @@ export declare class CancelToken {
  *
  * There is no session/conversation handle to manage: like the OpenAI and
  * Anthropic chat completion APIs, every call passes the full message
- * list, and an internal, always-on prompt-cache pool transparently
- * reuses KV state for whatever prefix (if any) a previous call already
- * computed - including from a *different* logical conversation that
- * happens to share a prefix (e.g. a common system prompt).
+ * list. Reuse requires a complete cached sequence to match the start
+ * of the next prompt, with at least one token left for prefill. An
+ * identical system prompt alone does not guarantee a cache hit.
  *
  * ```js
  * import { MlexModel } from 'mlex.js';
@@ -42,8 +41,7 @@ export declare class MlexModel {
    * Google QAT exports, wherever the underlying architecture is wired up.
    *
    * `promptCache` overrides the sizing of the model's internal
-   * prompt-cache pool (max entries / idle TTL / minimum-cacheable-tokens
-   * gate); omit it to keep the defaults.
+   * prompt-cache pool (entry count, idle TTL, token minimum and byte budget).
    */
   static load(modelPath: string, promptCache?: JsPromptCacheConfig | undefined | null): Promise<MlexModel>
   /**
@@ -81,7 +79,7 @@ export declare class MlexModel {
  * Anthropic chat APIs, callers pass the *full* running transcript on
  * every call (growing this array themselves between calls) and
  * `MlexModel.generate`'s internal prompt-cache pool transparently reuses
- * KV state for whatever prefix was already computed by a previous call.
+ * KV state when a complete cache entry matches the start of the prompt.
  */
 export interface JsChatMessage {
   role: string
@@ -234,7 +232,7 @@ export interface JsTool {
    * JSON Schema for the function's arguments (e.g.
    * `{ type: "object", properties: {...} }`).
    */
-  parameters: JsonValue
+  parameters: Record<string, unknown> | boolean
 }
 
 /** A parsed tool call recovered from model output. */

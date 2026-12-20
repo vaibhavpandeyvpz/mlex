@@ -15,7 +15,7 @@ This crate is the engine underneath the [`mlex.js` npm package](https://www.npmj
 - **System prompts.** A leading `role: "system"` message is rendered by every supported chat template, exactly like the OpenAI/Anthropic system role.
 - **Reasoning / "thinking".** Opt into Qwen3/3.5/3.6, Gemma4, MiniCPM5, and NemotronH's native "thinking" mode, with an optional token budget and the reasoning span automatically split out of the final answer.
 - **Tool calling.** Render OpenAI-style tool/function schemas into the model's native chat template and parse tool calls back out of the reply (Hermes-style JSON and Gemma's native key/value format).
-- **Stateless, automatic prompt caching.** [`Session::generate_cached`] takes the full message transcript on every call (mirroring the OpenAI/Anthropic chat APIs) and transparently reuses KV cache state for whatever prefix a previous call already computed — no session handle to manage, no explicit cache invalidation. Pool sizing is configurable via [`Session::load_with_cache_config`]; a single call can opt out via [`GenerateOptions::prompt_cache`].
+- **Prompt caching and cancellation.** Use `Session::generate_cached` for automatic in-memory reuse or `Session::generate_controlled` for cooperative cancellation and optional on-disk snapshots.
 - **Streaming.** Every generation entry point accepts an `on_token` callback invoked once per generated token.
 
 ## Supported architectures
@@ -93,7 +93,7 @@ let reply = session.generate_cached(&messages, None, GenerateOptions::default(),
 
 ### Multi-turn conversations
 
-There is no session/conversation handle to manage — like the OpenAI and Anthropic chat completion APIs, you grow the message list yourself and pass the _full_ transcript on every call. An internal prompt-cache pool transparently reuses KV state for whatever prefix was already computed (including across independent calls that happen to share a prefix, e.g. a common system prompt):
+Pass the full transcript on every turn. A hit requires a complete saved token sequence to match the start of the new prompt with at least one token left for prefill. A shared system prompt alone is insufficient. Media bytes and order must also match.
 
 ```rust
 let mut messages = vec![ChatMessage::user("What's the capital of France?")];
@@ -112,11 +112,37 @@ use std::time::Duration;
 
 let session = Session::load_with_cache_config(
     Path::new("./models/Qwen3-0.6B-4bit"),
-    PromptCacheConfig { max_entries: 32, ttl: Duration::from_secs(60), min_cacheable_tokens: 16 },
+    PromptCacheConfig {
+        max_entries: 32,
+        ttl: Duration::from_secs(60),
+        min_cacheable_tokens: 16,
+        max_bytes: Some(512 * 1024 * 1024),
+    },
 )?;
 ```
 
-To opt a single call out of the pool entirely (neither read nor write), set [`GenerateOptions::prompt_cache`] to `Some(false)` instead — the two are independent: `load_with_cache_config` sizes the pool once, `GenerateOptions::prompt_cache` toggles pool use per call.
+The optional `max_bytes` budget counts retained token IDs and tensor sizes. It excludes weights, temporary allocations and active requests. The pool also evicts least recently used entries when active MLX memory exceeds 90% of its allocator limit. Use `Some(0)` to disable in-memory retention or `GenerateOptions::prompt_cache: Some(false)` to bypass memory and disk on one call.
+
+### Cancellation and restart recovery
+
+```rust
+use mlex::generate::{FinishReason, GenerationControl};
+use std::{path::Path, sync::atomic::AtomicBool};
+
+let cancelled = AtomicBool::new(false); // another thread can set this flag
+let control = GenerationControl {
+    cancelled: Some(&cancelled),
+    snapshot: Some(Path::new("./private/chat-42.mlexkv")),
+};
+let reply = session.generate_controlled(&messages, None, options, control, |_| true)?;
+if reply.finish_reason == FinishReason::Aborted {
+    println!("Stopped");
+}
+```
+
+The engine checks the flag between 512-token text prefill chunks and during decoding. Media preprocessing and submitted GPU work can finish first. Returning `false` from the callback also stops decoding. An aborted decode does not publish partial caches or tool calls.
+
+Snapshots are optional, text-only and limited to 2 GiB per file. Pass a distinct `.mlexkv` file for each conversation in an existing private directory. The engine tries disk on a memory miss and replaces the file atomically on successful saves. Restore requires the same checkpoint and an exact saved prefix. I/O failures and stale or corrupt files are treated as cache misses. Snapshots contain sensitive unencrypted state. Only load trusted files and remove them yourself when no longer needed.
 
 ### Sampling
 

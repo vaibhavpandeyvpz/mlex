@@ -21,6 +21,25 @@ use crate::tokenizer::ContentPart;
 use crate::tokenizer::{ChatMessage, Tokenizer};
 use crate::tools::{Tool, ToolCall, ToolCallFormat};
 
+// Equal placeholder sequences can stand for different images or audio.
+// A media hit requires the same ordered set of attachments; additional
+// media starts a fresh lineage. Text requests avoid hashing.
+fn media_key(messages: &[ChatMessage]) -> blake3::Hash {
+    let mut hash = blake3::Hasher::new();
+    for part in messages.iter().flat_map(|m| &m.content) {
+        let (tag, bytes) = match part {
+            ContentPart::Text(_) => continue,
+            ContentPart::Image(i) => (1, &i.bytes),
+            ContentPart::Audio(a) => (2, &a.bytes),
+            ContentPart::Video(v) => (3, &v.bytes),
+        };
+        hash.update(&[tag]);
+        hash.update(&(bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    }
+    hash.finalize()
+}
+
 /// A loaded model + tokenizer pair, ready to generate.
 ///
 /// Prompt caching is stateless from the caller's perspective (mirroring
@@ -97,22 +116,20 @@ pub enum FinishReason {
 }
 
 /// Classify why generation stopped, given what the decode loop produced.
-/// Tool calls take precedence (the natural "end" of a tool-calling turn,
-/// whether or not an eos token followed), then a trailing eos token,
-/// then an explicit caller abort; anything else means the token budget
-/// ran out.
+/// Cancellation takes precedence over any partially streamed tool call.
+/// Otherwise tool calls win over EOS, then the token limit.
 fn classify_finish(
     generated: &[u32],
     eos_ids: &[u32],
     has_tool_calls: bool,
     aborted: bool,
 ) -> FinishReason {
-    if has_tool_calls {
+    if aborted {
+        FinishReason::Aborted
+    } else if has_tool_calls {
         FinishReason::ToolCalls
     } else if generated.last().is_some_and(|id| eos_ids.contains(id)) {
         FinishReason::Stop
-    } else if aborted {
-        FinishReason::Aborted
     } else {
         FinishReason::Length
     }
@@ -658,7 +675,9 @@ impl Session {
                 }
                 // The token that triggered the budget has been emitted but
                 // has not yet been fed into the model.
-                let forced = [vec![next], close_ids.clone()].concat();
+                let forced: Vec<_> = std::iter::once(next)
+                    .chain(close_ids.iter().copied())
+                    .collect();
                 let close_arr = Array::from_slice(&forced, &[1, forced.len() as i32]);
                 let logits = self.model.forward(&close_arr, caches)?;
                 let mut stopped = false;
@@ -703,12 +722,9 @@ impl Session {
     /// run only the uncached suffix (and any not-yet-fed media) through
     /// the model, then store the extended prefix back into the pool.
     ///
-    /// Two independent calls that happen to share a prefix (the common
-    /// case: the next turn of the same conversation, but also just two
-    /// unrelated calls sharing a system prompt) both benefit - there is no
-    /// caller-held session handle, so nothing needs to be reset when
-    /// switching to an unrelated conversation; it simply misses the pool
-    /// and starts cold, exactly like a fresh prompt would.
+    /// A hit requires the entire saved sequence to be a strict prefix of
+    /// the new prompt and the attachments to match. Switching conversations
+    /// requires no reset. Unrelated prompts start cold.
     pub fn generate_cached(
         &self,
         messages: &[ChatMessage],
@@ -748,17 +764,17 @@ impl Session {
         if control.stopped() {
             return Ok(cancelled());
         }
-        // Placeholder IDs alone do not identify the bytes of an attachment.
-        let cache_enabled = options.prompt_cache.unwrap_or(true) && media.is_empty();
+        let cache_enabled = options.prompt_cache.unwrap_or(true);
+        let attachments = (cache_enabled && !media.is_empty()).then(|| media_key(messages));
         let snapshot = control
             .snapshot
             .zip(self.snapshot_key.as_ref())
-            .filter(|_| cache_enabled);
+            .filter(|_| cache_enabled && media.is_empty());
         let hit = if cache_enabled {
             let mut pool = self.prompt_cache.lock().unwrap();
             pool.relieve_pressure();
             // Keep at least one token for the logits that seed decoding.
-            pool.find_longest_prefix(&full_ids[..full_ids.len().saturating_sub(1)])
+            pool.find_matching(&full_ids[..full_ids.len().saturating_sub(1)], attachments)
         } else {
             None
         };
@@ -773,6 +789,9 @@ impl Session {
             }
         };
         let mut new_suffix = &full_ids[fed_len..];
+        // A hit already contains every attachment in this request.
+        let no_media = MediaInputs::default();
+        let suffix_media = if fed_len > 0 { &no_media } else { &media };
         // Only split cancellable text prefill. Materialize each chunk so the
         // lazy graph doesn't queue the entire prompt before checking again.
         if control.cancelled.is_some() && media.is_empty() {
@@ -782,7 +801,16 @@ impl Session {
                 }
                 let (chunk, rest) = new_suffix.split_at(512);
                 let ids = Array::from_slice(chunk, &[1, 512]);
-                self.model.forward(&ids, &mut caches)?.eval()?;
+                self.model.forward(&ids, &mut caches)?;
+                ops::eval_all(
+                    caches
+                        .iter()
+                        .flat_map(crate::models::cache::LayerCache::arrays)
+                        .flatten(),
+                )?;
+                if cache_enabled {
+                    self.prompt_cache.lock().unwrap().relieve_pressure();
+                }
                 new_suffix = rest;
             }
         }
@@ -792,7 +820,7 @@ impl Session {
         let mut aborted = false;
         let generated_ids = self.generate_with_media_inner(
             new_suffix,
-            &media,
+            suffix_media,
             &mut caches,
             options,
             pending_reasoning,
@@ -826,7 +854,14 @@ impl Session {
             }
             if !control.stopped() {
                 let mut pool = self.prompt_cache.lock().unwrap();
-                pool.insert_or_update(cached_ids, caches, 0, 0, false);
+                pool.insert_matching(
+                    cached_ids,
+                    caches,
+                    media.images.len(),
+                    media.audios.len(),
+                    false,
+                    attachments,
+                );
                 pool.relieve_pressure();
             }
         }
@@ -861,15 +896,20 @@ impl Session {
             // style) rather than leaving raw call syntax in the reply.
             (crate::tools::strip_tool_calls(&text, format), calls)
         };
-        let finish_reason = if aborted || control.stopped() {
-            FinishReason::Aborted
-        } else {
-            classify_finish(&generated_ids, eos_ids, !calls.is_empty(), false)
-        };
+        let finish_reason = classify_finish(
+            &generated_ids,
+            eos_ids,
+            !calls.is_empty(),
+            aborted || control.stopped(),
+        );
 
         Ok(GenerateReply {
             text,
-            tool_calls: calls,
+            tool_calls: if finish_reason == FinishReason::Aborted {
+                Vec::new()
+            } else {
+                calls
+            },
             usage,
             reasoning,
             finish_reason,

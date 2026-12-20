@@ -2,6 +2,8 @@
 
 Internal NAPI-RS glue crate that compiles [`mlex`](../mlex) into a native Node.js addon (`.node` binary). It is **not published to crates.io** — see below for why — and is not meant to be depended on directly by other Rust crates.
 
+The npm entry point is [client.js](../../packages/node/client.js). It connects a per-call `AbortSignal` to a native `CancelToken` and cleans up its listener when generation settles. Rust owns cancellation checks, cache budgeting and snapshot I/O. Run `npm run build` to regenerate the internal binding files after changing the native API. Keep [client.d.ts](../../packages/node/client.d.ts) and the [public examples](../../packages/node/README.md) in sync.
+
 ## Why this isn't published
 
 Unlike `mlex`, this crate has no useful Rust API surface:

@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { MlexModel } from "../index.js";
+import { MlexModel } from "../client.js";
 import { hasCapability, registry } from "./models.js";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..", "..", "..");

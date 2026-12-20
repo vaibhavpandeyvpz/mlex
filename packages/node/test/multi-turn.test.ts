@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { MlexModel } from "../index.js";
+import { MlexModel } from "../client.js";
 import { registry } from "./models.js";
 
 // There is no conversation/session handle: the caller grows the message

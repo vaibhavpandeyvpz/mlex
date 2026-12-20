@@ -3,13 +3,9 @@
 //! Mirrors how the hosted chat APIs actually expose prompt caching: the
 //! caller sends the *full* message list on every call (no session handle),
 //! and the server transparently keeps a small pool of recently-used
-//! prefixes' KV state around so that two calls sharing a prefix (most
-//! commonly: the same conversation's next turn, but also just two
-//! unrelated calls sharing a system prompt) skip re-running the model over
-//! the shared part. OpenAI does this fully automatically; Anthropic adds
-//! explicit `cache_control` breakpoint hints - this pool supports the
-//! automatic (unpinned, LRU + TTL) case, which is enough to reproduce
-//! `Conversation`'s old speedup without requiring a caller-held handle.
+//! prefixes' KV state. A hit requires an entire entry to match the
+//! beginning of the new token sequence. The pool cannot roll back
+//! recurrent layers to an arbitrary point in a cached conversation.
 //!
 //! [`LayerCache`] cloning is a cheap refcount bump per `Array` field (MLX
 //! arrays are `shared_ptr`-backed - see `Array::clone` in `array.rs`), so
@@ -32,6 +28,7 @@ pub struct CacheEntry {
     pub fed_images: usize,
     pub fed_audios: usize,
     bytes: usize,
+    media_key: Option<blake3::Hash>,
     last_used: Instant,
     /// Exempt from LRU/TTL eviction (mirrors Anthropic's explicit
     /// `cache_control: {type: "ephemeral"}` breakpoints). Not yet wired to
@@ -120,11 +117,20 @@ impl PromptCachePool {
     /// Returns `None` (equivalent to a fresh/cold start) if no entry is a
     /// prefix of `ids`, or the pool is empty.
     pub fn find_longest_prefix(&mut self, ids: &[u32]) -> Option<(CacheEntry, usize)> {
+        self.find_matching(ids, None)
+    }
+
+    pub(crate) fn find_matching(
+        &mut self,
+        ids: &[u32],
+        media_key: Option<blake3::Hash>,
+    ) -> Option<(CacheEntry, usize)> {
         self.evict_expired();
 
         let mut best: Option<usize> = None; // entry index
         for (i, entry) in self.entries.iter().enumerate() {
-            if !entry.ids.is_empty()
+            if entry.media_key == media_key
+                && !entry.ids.is_empty()
                 && is_prefix(&entry.ids, ids)
                 && best
                     .map(|b| entry.ids.len() > self.entries[b].ids.len())
@@ -161,13 +167,27 @@ impl PromptCachePool {
         fed_audios: usize,
         pinned: bool,
     ) {
+        self.insert_matching(ids, caches, fed_images, fed_audios, pinned, None)
+    }
+
+    pub(crate) fn insert_matching(
+        &mut self,
+        ids: Vec<u32>,
+        caches: Vec<LayerCache>,
+        fed_images: usize,
+        fed_audios: usize,
+        pinned: bool,
+        media_key: Option<blake3::Hash>,
+    ) {
+        self.evict_expired();
         let now = Instant::now();
-        if ids.len() < self.min_cacheable_tokens
-            && !self.entries.iter().any(|e| is_prefix(&e.ids, &ids))
-        {
+        let lineage = self
+            .entries
+            .iter()
+            .position(|e| e.media_key == media_key && is_prefix(&e.ids, &ids));
+        if ids.len() < self.min_cacheable_tokens && lineage.is_none() {
             return;
         }
-        self.evict_expired();
         let bytes = caches.iter().flat_map(LayerCache::arrays).flatten().fold(
             std::mem::size_of_val(ids.as_slice()),
             |total, array| {
@@ -179,7 +199,8 @@ impl PromptCachePool {
         if !pinned && bytes > self.max_bytes {
             return;
         }
-        if let Some(existing) = self.entries.iter_mut().find(|e| is_prefix(&e.ids, &ids)) {
+        if let Some(index) = lineage {
+            let existing = &mut self.entries[index];
             existing.bytes = bytes;
             existing.ids = ids;
             existing.caches = caches;
@@ -187,11 +208,12 @@ impl PromptCachePool {
             existing.fed_audios = fed_audios;
             existing.last_used = now;
             existing.pinned = existing.pinned || pinned;
-            self.evict_lru_if_over_capacity();
+            self.trim(self.max_bytes);
             return;
         }
 
         self.entries.push(CacheEntry {
+            media_key,
             bytes,
             ids,
             caches,
@@ -200,7 +222,7 @@ impl PromptCachePool {
             last_used: now,
             pinned,
         });
-        self.evict_lru_if_over_capacity();
+        self.trim(self.max_bytes);
     }
 
     fn evict_expired(&mut self) {
@@ -242,10 +264,6 @@ impl PromptCachePool {
         if over > 0 {
             self.trim(self.cached_bytes().saturating_sub(over));
         }
-    }
-
-    fn evict_lru_if_over_capacity(&mut self) {
-        self.trim(self.max_bytes);
     }
 
     fn trim(&mut self, budget: usize) {
@@ -401,6 +419,19 @@ mod tests {
         assert_eq!(pool.len(), 1);
         pool.insert_or_update(vec![2, 3, 4, 5], vec![], 0, 0, false);
         assert_eq!(pool.find_longest_prefix(&[2, 3, 4, 5]).unwrap().1, 3);
+    }
+
+    #[test]
+    fn different_media_with_the_same_placeholder_never_shares_kv() {
+        let mut pool = PromptCachePool::new(4, Duration::from_secs(60), 1);
+        let a = Some(blake3::hash(b"red"));
+        let b = Some(blake3::hash(b"blue"));
+        pool.insert_matching(vec![1, 2], vec![], 1, 0, false, a);
+        assert!(pool.find_matching(&[1, 2, 3], b).is_none());
+        assert!(pool.find_longest_prefix(&[1, 2, 3]).is_none());
+        pool.insert_matching(vec![1, 2], vec![], 1, 0, false, b);
+        assert_eq!(pool.len(), 2);
+        assert_eq!(pool.find_matching(&[1, 2, 3], a).unwrap().1, 2);
     }
 
     #[test]

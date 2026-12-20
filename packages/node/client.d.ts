@@ -24,7 +24,10 @@ export interface JsGenerateOptions extends NativeOptions {
 /** A loaded MLX model with a shared in-process prompt cache. */
 export declare class MlexModel {
   private constructor();
-  static load(modelPath: string, promptCache?: JsPromptCacheConfig | null): Promise<MlexModel>;
+  static load(
+    modelPath: string,
+    promptCache?: JsPromptCacheConfig | null,
+  ): Promise<MlexModel>;
   generate(
     messages: JsChatMessage[],
     options?: JsGenerateOptions | null,

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { MlexModel } from "../index.js";
+import { MlexModel } from "../client.js";
 import { registry } from "./models.js";
 
 // `MlexModel.generate`'s internal prompt-cache pool is stateless from the

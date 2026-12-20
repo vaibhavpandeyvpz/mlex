@@ -17,7 +17,7 @@ Under the hood, this package wraps the [`mlex`](https://crates.io/crates/mlex) R
 - **Usage metrics.** Every reply includes an OpenAI/Anthropic-style `usage` block (`promptTokens`, `cachedTokens`, `completionTokens`).
 - **Tool calling.** Pass OpenAI-style function schemas; get parsed tool calls back out of the reply.
 - **Streaming.** Optional `onToken` callback fires once per generated token.
-- **Stateless, automatic prompt caching.** No session handle to manage — grow the `messages` array yourself between calls (like the OpenAI/Anthropic APIs) and a transparent prompt-cache pool reuses KV state for whatever prefix was already computed. Opt a single call out with `options.promptCache: false`, or size the pool itself (max entries, idle TTL, minimum-cacheable-tokens) via `MlexModel.load`'s second argument.
+- **Prompt caching and cancellation.** The model reuses complete cached prefixes in memory. You can bound the pool, save text state across restarts and stop requests with an `AbortSignal`.
 
 ## Installation
 
@@ -79,7 +79,7 @@ await model.generate(messages, { enableThinking: true }, (err, token) => {
 
 ### Multi-turn conversations
 
-There's no conversation/session object — just grow the `messages` array yourself and call `generate` again. The shared prefix (system prompt, earlier turns) is served from an internal cache automatically:
+Pass the full `messages` array every turn. A cache hit requires the entire stored token sequence to match the start of the new prompt, with at least one token left to evaluate. Sharing only the system prompt or changing the rendered chat history can cause a miss. For media, the attachment bytes and order must also match.
 
 ```js
 const messages = [{ role: "user", content: "What's the capital of France?" }];
@@ -97,10 +97,32 @@ const model = await MlexModel.load("./models/Qwen3-0.6B-4bit", {
   maxEntries: 32,
   ttlSeconds: 60,
   minCacheableTokens: 16,
+  maxBytes: 512 * 1024 ** 2, // 512 MiB of retained token IDs and tensors
 });
 ```
 
-To opt a single call out of the pool entirely (neither read nor write), pass `promptCache: false` in that call's `generate` options instead — see [Sampling options](#sampling-options)/[Types](#types) below. The two are independent: `MlexModel.load`'s second argument sizes the pool once; `generate`'s `options.promptCache` toggles pool use per call.
+The optional `maxBytes` budget covers retained token IDs and tensor sizes. It excludes model weights, temporary allocations and active requests. With no byte budget the entry count and TTL still apply. When active MLX memory exceeds 90% of its allocator limit, the pool also sheds least recently used entries. Set `maxBytes: 0` to disable in-memory retention. Pass `promptCache: false` on a request to bypass both memory and disk.
+
+### Cancellation and restart recovery
+
+```js
+const controller = new AbortController();
+const timer = setTimeout(() => controller.abort(), 10_000);
+try {
+  const result = await model.generate(messages, {
+    signal: controller.signal,
+    snapshotPath: "./private/chat-42.mlexkv",
+  });
+  if (result.finishReason === "aborted") console.log("Stopped");
+  else console.log(result.text, result.usage.cachedTokens);
+} finally {
+  clearTimeout(timer);
+}
+```
+
+Cancellation is cooperative. The engine checks between 512-token chunks of text prefill and during decoding. Media preprocessing and submitted GPU work can finish first. An aborted decode can return partial text with no tool calls. It does not replace cached state.
+
+Disk caching is off by default. Use a separate `.mlexkv` path per conversation in an existing private directory you control. A successful text turn can atomically replace the file. On a memory miss, the same checkpoint can restore the saved state if the prefix matches. Missing, incompatible or corrupt files cause a cold prefill. Reads and writes are best effort, add latency and have a 2 GiB file limit. Snapshots contain sensitive, unencrypted model state. Only read trusted files and delete them when the conversation is removed. The memory TTL does not clean up files.
 
 ### Sampling options
 
@@ -146,7 +168,7 @@ const { usage } = await model.generate(messages);
 console.log(usage.promptTokens, usage.cachedTokens, usage.completionTokens);
 ```
 
-`cachedTokens` is how many of `promptTokens` were served from the internal prompt-cache pool (an exact-prefix hit) rather than recomputed this call.
+`cachedTokens` counts prompt tokens served from memory or a matching disk snapshot.
 
 ### Tool calling
 
@@ -229,7 +251,9 @@ interface JsGenerateOptions {
   tools?: JsTool[]; // enables tool calling for this call
   enableThinking?: boolean; // opt into "thinking" mode, where supported
   reasoningBudgetTokens?: number; // cap on the reasoning span's length
-  promptCache?: boolean; // default true; false runs the call fully cold (no pool read/write)
+  promptCache?: boolean; // default true, false bypasses memory and disk
+  signal?: AbortSignal;
+  snapshotPath?: string; // optional trusted .mlexkv file for text turns
 }
 
 interface JsToken {
@@ -242,7 +266,7 @@ interface JsToken {
 interface JsTool {
   name: string;
   description?: string;
-  parameters: object; // JSON Schema
+  parameters: Record<string, unknown> | boolean; // JSON Schema
 }
 
 interface JsToolCall {
@@ -268,7 +292,8 @@ interface JsGenerateResult {
 interface JsPromptCacheConfig {
   maxEntries?: number; // default 16; max cached prefixes kept at once (LRU-evicted beyond this)
   ttlSeconds?: number; // default 300 (5 minutes); how long an unused entry is kept
-  minCacheableTokens?: number; // default 8; prompts shorter than this are never cached
+  minCacheableTokens?: number; // default 8 for in-memory entries
+  maxBytes?: number; // optional in-memory budget, zero disables retention
 }
 ```
 

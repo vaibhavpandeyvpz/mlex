@@ -12,8 +12,10 @@ class MlexModel {
   }
 
   static async load(path, config) {
-    if (config?.maxBytes != null &&
-        (!Number.isSafeInteger(config.maxBytes) || config.maxBytes < 0)) {
+    if (
+      config?.maxBytes != null &&
+      (!Number.isSafeInteger(config.maxBytes) || config.maxBytes < 0)
+    ) {
       throw new RangeError("maxBytes must be a nonnegative safe integer");
     }
     return new MlexModel(await NativeModel.load(path, config));
@@ -28,7 +30,8 @@ class MlexModel {
   }
 
   async generate(messages, options, onToken) {
-    if (!options?.signal) return this.#native.generate(messages, options, onToken);
+    if (!options?.signal)
+      return this.#native.generate(messages, options, onToken);
     const { signal, ...params } = options;
     const token = new CancelToken();
     const cancel = () => token.cancel();
@@ -36,9 +39,11 @@ class MlexModel {
     else signal.addEventListener("abort", cancel, { once: true });
     try {
       // A token queued by the native thread may arrive after cancellation.
-      const deliver = onToken && ((error, value) => {
-        if (!signal.aborted) onToken(error, value);
-      });
+      const deliver =
+        onToken &&
+        ((error, value) => {
+          if (!signal.aborted) onToken(error, value);
+        });
       return await this.#native.generate(messages, params, deliver, token);
     } finally {
       signal.removeEventListener("abort", cancel);

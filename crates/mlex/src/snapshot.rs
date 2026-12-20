@@ -50,6 +50,7 @@ pub(crate) fn model_key(dir: &Path) -> io::Result<ModelKey> {
         {
             use std::os::unix::fs::MetadataExt;
             hash.update(&meta.ino().to_le_bytes());
+            hash.update(&meta.ctime().to_le_bytes());
             hash.update(&meta.ctime_nsec().to_le_bytes());
         }
     }
@@ -75,16 +76,16 @@ fn kind(layer: &LayerCache) -> u8 {
 // mlx_view reinterprets the last dimension without converting the values.
 // This preserves BF16/FP16 and recurrent FP32 state bit-for-bit.
 fn view(array: &Array, dtype: Dtype) -> Result<Array> {
-    let mut raw = Array::new_handle();
+    let mut output = Array::from_raw(Array::new_handle());
     unsafe {
         check(sys::mlx_view(
-            &mut raw,
+            &mut output.raw,
             array.raw,
             dtype.to_raw(),
             stream::stream(),
         ))?;
     }
-    Ok(Array::from_raw(raw))
+    Ok(output)
 }
 
 fn read<const N: usize>(input: &mut impl Read) -> Result<[u8; N]> {
@@ -105,6 +106,17 @@ pub(crate) fn save(
     control: GenerationControl<'_>,
 ) -> Result<()> {
     if !valid_path(path) || ids.is_empty() || control.stopped() {
+        return Err(invalid());
+    }
+    // Reject oversized states before materializing or writing any layer.
+    let bytes = layers
+        .iter()
+        .flat_map(LayerCache::arrays)
+        .flatten()
+        .fold(0u64, |total, array| {
+            total.saturating_add(unsafe { sys::mlx_array_nbytes(array.raw) } as u64)
+        });
+    if bytes >= LIMIT {
         return Err(invalid());
     }
     let mut tmp = tempfile::NamedTempFile::new_in(path.parent().ok_or_else(invalid)?)?;
