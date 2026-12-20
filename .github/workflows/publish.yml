@@ -7,10 +7,8 @@ name: Publish
 # NAPI-RS glue crate) is never published to crates.io - only its compiled
 # `.node` addon ships, inside the npm package.
 #
-# Required secrets:
-#   CARGO_REGISTRY_TOKEN  - crates.io API token with publish rights.
-#   NPM_TOKEN             - npm automation token with publish rights for the
-#                            `mlex.js` package (must have public-package access).
+# crates.io uses CARGO_REGISTRY_TOKEN. The mlex.js trusted publisher on npm
+# must allow direct publishing from vaibhavpandeyvpz/mlex via publish.yml.
 on:
   push:
     tags:
@@ -56,6 +54,9 @@ jobs:
 
   publish-npm:
     runs-on: macos-26
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4
 
@@ -69,10 +70,12 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
-          registry-url: "https://registry.npmjs.org"
+          node-version: "24"
           cache: npm
           cache-dependency-path: packages/node/package-lock.json
+
+      - name: Update npm for trusted publishing
+        run: npm install --global npm@11
 
       - name: Derive version from tag
         id: version
@@ -92,6 +95,4 @@ jobs:
 
       - name: Publish to npm
         working-directory: packages/node
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: npm publish --access public
