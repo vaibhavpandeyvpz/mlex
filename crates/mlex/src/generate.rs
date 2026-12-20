@@ -1,6 +1,7 @@
 //! High-level generation loop: prompt in, tokens out.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use serde_json::Value;
@@ -32,6 +33,23 @@ pub struct Session {
     model: Model,
     tokenizer: Tokenizer,
     prompt_cache: Mutex<PromptCachePool>,
+    snapshot_key: Option<crate::snapshot::ModelKey>,
+}
+
+/// Per-request controls kept separate from sampling options. A cancelled
+/// request never replaces a cached prefix. Sessions remain reusable.
+#[derive(Default, Clone, Copy)]
+pub struct GenerationControl<'a> {
+    pub cancelled: Option<&'a AtomicBool>,
+    /// One private file per conversation, managed by the caller. Text only.
+    pub snapshot: Option<&'a Path>,
+}
+
+impl GenerationControl<'_> {
+    pub(crate) fn stopped(&self) -> bool {
+        self.cancelled
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
 }
 
 /// One step of streamed generation.
@@ -74,8 +92,7 @@ pub enum FinishReason {
     /// The reply issued one or more tool calls (see
     /// [`GenerateReply::tool_calls`]).
     ToolCalls,
-    /// The caller's `on_token` callback stopped generation early by
-    /// returning `false`.
+    /// The caller cancelled or returned `false` from `on_token`.
     Aborted,
 }
 
@@ -220,7 +237,10 @@ impl Session {
     /// Like [`Session::load`], but with the prompt-cache pool's sizing
     /// (max entries, idle TTL, minimum-cacheable-tokens gate) overridden
     /// instead of [`PromptCacheConfig::default`].
-    pub fn load_with_cache_config(model_dir: &Path, cache_config: PromptCacheConfig) -> Result<Self> {
+    pub fn load_with_cache_config(
+        model_dir: &Path,
+        cache_config: PromptCacheConfig,
+    ) -> Result<Self> {
         let model = Model::load(model_dir)?;
         let mut tokenizer = Tokenizer::load(model_dir)?;
         register_extra_eos_ids(model_dir, &mut tokenizer);
@@ -228,6 +248,7 @@ impl Session {
             model,
             tokenizer,
             prompt_cache: Mutex::new(PromptCachePool::from_config(cache_config)),
+            snapshot_key: crate::snapshot::model_key(model_dir).ok(),
         })
     }
 
@@ -635,7 +656,10 @@ impl Session {
                     next = self.sample_last(&logits, &mut sampler)?;
                     continue;
                 }
-                let close_arr = Array::from_slice(&close_ids, &[1, close_ids.len() as i32]);
+                // The token that triggered the budget has been emitted but
+                // has not yet been fed into the model.
+                let forced = [vec![next], close_ids.clone()].concat();
+                let close_arr = Array::from_slice(&forced, &[1, forced.len() as i32]);
                 let logits = self.model.forward(&close_arr, caches)?;
                 let mut stopped = false;
                 for &id in &close_ids {
@@ -690,46 +714,97 @@ impl Session {
         messages: &[ChatMessage],
         tools: Option<&[Tool]>,
         options: GenerateOptions,
+        on_token: impl FnMut(GeneratedToken) -> bool,
+    ) -> Result<GenerateReply> {
+        self.generate_controlled(
+            messages,
+            tools,
+            options,
+            GenerationControl::default(),
+            on_token,
+        )
+    }
+
+    /// Like [Session::generate_cached], with cooperative cancellation and
+    /// optional text-prefix snapshots. Already submitted GPU work completes.
+    pub fn generate_controlled(
+        &self,
+        messages: &[ChatMessage],
+        tools: Option<&[Tool]>,
+        options: GenerateOptions,
+        control: GenerationControl<'_>,
         mut on_token: impl FnMut(GeneratedToken) -> bool,
     ) -> Result<GenerateReply> {
+        let cancelled = || GenerateReply {
+            finish_reason: FinishReason::Aborted,
+            ..Default::default()
+        };
+        if control.stopped() {
+            return Ok(cancelled());
+        }
         let (full_ids, media, pending_reasoning) =
             self.encode_chat_with_media_full_inner(messages, tools, options.enable_thinking)?;
 
-        let cache_enabled = options.prompt_cache.unwrap_or(true);
-        let (mut caches, fed_len, fed_images, fed_audios) = if cache_enabled {
+        if control.stopped() {
+            return Ok(cancelled());
+        }
+        // Placeholder IDs alone do not identify the bytes of an attachment.
+        let cache_enabled = options.prompt_cache.unwrap_or(true) && media.is_empty();
+        let snapshot = control
+            .snapshot
+            .zip(self.snapshot_key.as_ref())
+            .filter(|_| cache_enabled);
+        let hit = if cache_enabled {
             let mut pool = self.prompt_cache.lock().unwrap();
-            match pool.find_longest_prefix(&full_ids) {
-                Some((entry, shared)) => (entry.caches, shared, entry.fed_images, entry.fed_audios),
-                None => (self.new_caches(), 0, 0, 0),
-            }
+            pool.relieve_pressure();
+            // Keep at least one token for the logits that seed decoding.
+            pool.find_longest_prefix(&full_ids[..full_ids.len().saturating_sub(1)])
         } else {
-            (self.new_caches(), 0, 0, 0)
+            None
         };
-
-        let new_suffix = &full_ids[fed_len..];
-        let new_media = MediaInputs {
-            images: media.images[fed_images.min(media.images.len())..].to_vec(),
-            audios: media.audios[fed_audios.min(media.audios.len())..].to_vec(),
+        let (mut caches, fed_len) = match hit {
+            Some((entry, shared)) => (entry.caches, shared),
+            None => {
+                let mut fresh = self.new_caches();
+                let restored = snapshot.and_then(|(path, key)| {
+                    crate::snapshot::restore(path, key, &full_ids, &mut fresh, control).ok()
+                });
+                (fresh, restored.unwrap_or(0))
+            }
         };
-
-        let mut generated_ids = Vec::new();
+        let mut new_suffix = &full_ids[fed_len..];
+        // Only split cancellable text prefill. Materialize each chunk so the
+        // lazy graph doesn't queue the entire prompt before checking again.
+        if control.cancelled.is_some() && media.is_empty() {
+            while new_suffix.len() > 512 {
+                if control.stopped() {
+                    return Ok(cancelled());
+                }
+                let (chunk, rest) = new_suffix.split_at(512);
+                let ids = Array::from_slice(chunk, &[1, 512]);
+                self.model.forward(&ids, &mut caches)?.eval()?;
+                new_suffix = rest;
+            }
+        }
+        if control.stopped() {
+            return Ok(cancelled());
+        }
         let mut aborted = false;
-        let ids = self.generate_with_media_inner(
+        let generated_ids = self.generate_with_media_inner(
             new_suffix,
-            &new_media,
+            &media,
             &mut caches,
             options,
             pending_reasoning,
             |tok| {
-                generated_ids.push(tok.id);
-                let keep_going = on_token(tok);
+                let keep_going = !control.stopped() && on_token(tok) && !control.stopped();
                 if !keep_going {
                     aborted = true;
                 }
                 keep_going
             },
         )?;
-        debug_assert_eq!(ids, generated_ids);
+        aborted |= control.stopped();
 
         let usage = Usage {
             prompt_tokens: full_ids.len(),
@@ -737,16 +812,23 @@ impl Session {
             completion_tokens: generated_ids.len(),
         };
 
-        if cache_enabled {
+        if cache_enabled && !aborted {
             let mut cached_ids = full_ids;
-            cached_ids.extend_from_slice(&generated_ids);
-            self.prompt_cache.lock().unwrap().insert_or_update(
-                cached_ids,
-                caches,
-                media.images.len(),
-                media.audios.len(),
-                false,
-            );
+            // EOS stops decoding before its forward pass. Only retain the
+            // tokens actually represented by the tensors.
+            let eos = generated_ids
+                .last()
+                .is_some_and(|id| self.tokenizer.eos_token_ids().contains(id));
+            cached_ids.extend_from_slice(&generated_ids[..generated_ids.len() - usize::from(eos)]);
+            if let Some((path, key)) = snapshot {
+                // Snapshot I/O is best effort and never holds the pool lock.
+                let _ = crate::snapshot::save(path, key, &cached_ids, &caches, control);
+            }
+            if !control.stopped() {
+                let mut pool = self.prompt_cache.lock().unwrap();
+                pool.insert_or_update(cached_ids, caches, 0, 0, false);
+                pool.relieve_pressure();
+            }
         }
 
         // Decode without stripping special tokens (see
@@ -779,8 +861,11 @@ impl Session {
             // style) rather than leaving raw call syntax in the reply.
             (crate::tools::strip_tool_calls(&text, format), calls)
         };
-        let finish_reason =
-            classify_finish(&generated_ids, eos_ids, !calls.is_empty(), aborted);
+        let finish_reason = if aborted || control.stopped() {
+            FinishReason::Aborted
+        } else {
+            classify_finish(&generated_ids, eos_ids, !calls.is_empty(), false)
+        };
 
         Ok(GenerateReply {
             text,
@@ -883,7 +968,10 @@ mod tests {
 
     #[test]
     fn finish_empty_generation_without_abort_is_length() {
-        assert_eq!(classify_finish(&[], EOS, false, false), FinishReason::Length);
+        assert_eq!(
+            classify_finish(&[], EOS, false, false),
+            FinishReason::Length
+        );
     }
 }
 

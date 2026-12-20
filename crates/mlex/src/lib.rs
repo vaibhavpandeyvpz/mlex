@@ -26,6 +26,7 @@ pub mod prompt_cache;
 pub mod quant;
 pub mod reasoning;
 pub mod sampling;
+mod snapshot;
 pub mod stream;
 pub mod streaming;
 mod sys;

@@ -96,6 +96,41 @@ pub enum LayerCache {
 }
 
 impl LayerCache {
+    /// The same ordered slots are used for memory accounting and snapshots.
+    pub(crate) fn arrays(&self) -> Vec<&Option<Array>> {
+        match self {
+            Self::Attention(c) => vec![&c.keys, &c.values],
+            Self::GatedDelta(c) => vec![&c.conv_state, &c.recur_state],
+            Self::Dhara(c) => vec![
+                &c.attn.keys,
+                &c.attn.values,
+                &c.canon_a,
+                &c.canon_b_q,
+                &c.canon_b_k,
+                &c.canon_b_v,
+                &c.canon_c,
+                &c.canon_d,
+            ],
+        }
+    }
+
+    pub(crate) fn arrays_mut(&mut self) -> Vec<&mut Option<Array>> {
+        match self {
+            Self::Attention(c) => vec![&mut c.keys, &mut c.values],
+            Self::GatedDelta(c) => vec![&mut c.conv_state, &mut c.recur_state],
+            Self::Dhara(c) => vec![
+                &mut c.attn.keys,
+                &mut c.attn.values,
+                &mut c.canon_a,
+                &mut c.canon_b_q,
+                &mut c.canon_b_k,
+                &mut c.canon_b_v,
+                &mut c.canon_c,
+                &mut c.canon_d,
+            ],
+        }
+    }
+
     pub fn new_attention() -> Self {
         LayerCache::Attention(KvCache::new())
     }

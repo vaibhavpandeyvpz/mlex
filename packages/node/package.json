@@ -18,10 +18,12 @@
     "qwen",
     "gemma"
   ],
-  "main": "index.js",
-  "types": "index.d.ts",
+  "main": "client.js",
+  "types": "client.d.ts",
   "readme": "README.md",
   "files": [
+    "client.js",
+    "client.d.ts",
     "index.js",
     "index.d.ts",
     "README.md",

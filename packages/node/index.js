@@ -587,4 +587,5 @@ if (!nativeBinding) {
 }
 
 module.exports = nativeBinding
+module.exports.CancelToken = nativeBinding.CancelToken
 module.exports.MlexModel = nativeBinding.MlexModel

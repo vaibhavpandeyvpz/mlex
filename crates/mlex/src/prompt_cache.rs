@@ -31,6 +31,7 @@ pub struct CacheEntry {
     pub caches: Vec<LayerCache>,
     pub fed_images: usize,
     pub fed_audios: usize,
+    bytes: usize,
     last_used: Instant,
     /// Exempt from LRU/TTL eviction (mirrors Anthropic's explicit
     /// `cache_control: {type: "ephemeral"}` breakpoints). Not yet wired to
@@ -46,6 +47,8 @@ pub struct PromptCacheConfig {
     pub max_entries: usize,
     pub ttl: Duration,
     pub min_cacheable_tokens: usize,
+    /// Optional budget for retained token IDs and tensor data, excluding weights.
+    pub max_bytes: Option<usize>,
 }
 
 impl Default for PromptCacheConfig {
@@ -56,6 +59,7 @@ impl Default for PromptCacheConfig {
             max_entries: 16,
             ttl: Duration::from_secs(5 * 60),
             min_cacheable_tokens: 8,
+            max_bytes: None,
         }
     }
 }
@@ -69,6 +73,7 @@ pub struct PromptCachePool {
     max_entries: usize,
     ttl: Duration,
     min_cacheable_tokens: usize,
+    max_bytes: usize,
 }
 
 impl PromptCachePool {
@@ -78,6 +83,7 @@ impl PromptCachePool {
             max_entries,
             ttl,
             min_cacheable_tokens,
+            max_bytes: usize::MAX,
         }
     }
 
@@ -95,7 +101,9 @@ impl PromptCachePool {
     }
 
     pub fn from_config(config: PromptCacheConfig) -> Self {
-        Self::new(config.max_entries, config.ttl, config.min_cacheable_tokens)
+        let mut pool = Self::new(config.max_entries, config.ttl, config.min_cacheable_tokens);
+        pool.max_bytes = config.max_bytes.unwrap_or(usize::MAX);
+        pool
     }
 
     /// Find the entry whose `ids` is the longest exact prefix of `ids`,
@@ -159,17 +167,32 @@ impl PromptCachePool {
         {
             return;
         }
+        self.evict_expired();
+        let bytes = caches.iter().flat_map(LayerCache::arrays).flatten().fold(
+            std::mem::size_of_val(ids.as_slice()),
+            |total, array| {
+                // SAFETY: array owns its MLX handle for the duration of the query.
+                total.saturating_add(unsafe { crate::sys::mlx_array_nbytes(array.raw) })
+            },
+        );
+        // An oversized extension must not flush the useful, shorter prefix.
+        if !pinned && bytes > self.max_bytes {
+            return;
+        }
         if let Some(existing) = self.entries.iter_mut().find(|e| is_prefix(&e.ids, &ids)) {
+            existing.bytes = bytes;
             existing.ids = ids;
             existing.caches = caches;
             existing.fed_images = fed_images;
             existing.fed_audios = fed_audios;
             existing.last_used = now;
             existing.pinned = existing.pinned || pinned;
+            self.evict_lru_if_over_capacity();
             return;
         }
 
         self.entries.push(CacheEntry {
+            bytes,
             ids,
             caches,
             fed_images,
@@ -187,8 +210,47 @@ impl PromptCachePool {
             .retain(|e| e.pinned || now.duration_since(e.last_used) < ttl);
     }
 
+    /// Logical size. Shared buffers are counted per prefix, conservatively.
+    pub fn cached_bytes(&self) -> usize {
+        self.entries
+            .iter()
+            .fold(0usize, |sum, e| sum.saturating_add(e.bytes))
+    }
+
+    /// Leave headroom for prefill and decoding when MLX approaches its
+    /// allocator limit. Never change process-wide allocator settings.
+    pub(crate) fn relieve_pressure(&mut self) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let (mut active, mut limit) = (0, 0);
+        // SAFETY: MLX writes a size_t into each live local on success.
+        unsafe {
+            if crate::sys::mlx_get_memory_limit(&mut limit) != 0
+                || limit == 0
+                || crate::sys::mlx_get_active_memory(&mut active) != 0
+            {
+                return;
+            }
+        }
+        self.trim_for_memory(active, limit);
+    }
+
+    fn trim_for_memory(&mut self, active: usize, limit: usize) {
+        let reserve = limit / 10;
+        let over = active.saturating_sub(limit - reserve);
+        if over > 0 {
+            self.trim(self.cached_bytes().saturating_sub(over));
+        }
+    }
+
     fn evict_lru_if_over_capacity(&mut self) {
-        while self.entries.len() > self.max_entries {
+        self.trim(self.max_bytes);
+    }
+
+    fn trim(&mut self, budget: usize) {
+        let mut bytes = self.cached_bytes();
+        while self.entries.len() > self.max_entries || bytes > budget {
             let victim = self
                 .entries
                 .iter()
@@ -198,7 +260,7 @@ impl PromptCachePool {
                 .map(|(i, _)| i);
             match victim {
                 Some(i) => {
-                    self.entries.remove(i);
+                    bytes = bytes.saturating_sub(self.entries.remove(i).bytes);
                 }
                 // Every entry is pinned - nothing evictable, stop trying.
                 None => break,
@@ -323,6 +385,37 @@ mod tests {
         pool.insert_or_update(turn_two.clone(), empty_caches(), 0, 0, false);
         assert_eq!(pool.len(), 1);
         assert!(pool.find_longest_prefix(&turn_two).is_some());
+    }
+
+    #[test]
+    fn memory_budget_checks_extensions_and_preserves_shorter_prefixes() {
+        let mut pool = PromptCachePool::from_config(PromptCacheConfig {
+            max_bytes: Some(12),
+            min_cacheable_tokens: 1,
+            ..Default::default()
+        });
+        pool.insert_or_update(vec![1], vec![], 0, 0, false);
+        pool.insert_or_update(vec![2], vec![], 0, 0, false);
+        pool.insert_or_update(vec![2, 3, 4], vec![], 0, 0, false);
+        assert_eq!(pool.cached_bytes(), 12);
+        assert_eq!(pool.len(), 1);
+        pool.insert_or_update(vec![2, 3, 4, 5], vec![], 0, 0, false);
+        assert_eq!(pool.find_longest_prefix(&[2, 3, 4, 5]).unwrap().1, 3);
+    }
+
+    #[test]
+    fn pressure_trims_idle_entries_but_does_not_invalidate_a_live_fork() {
+        let mut pool = PromptCachePool::new(8, Duration::from_secs(60), 1);
+        pool.insert_or_update(vec![1], vec![], 0, 0, true);
+        pool.insert_or_update(vec![2], vec![], 0, 0, false);
+        let (live, _) = pool.find_longest_prefix(&[2]).unwrap();
+        pool.trim_for_memory(90, 100);
+        assert_eq!(pool.len(), 2);
+        pool.trim_for_memory(101, 100);
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool.cached_bytes(), 4);
+        assert_eq!(live.ids, vec![2]);
+        assert!(pool.find_longest_prefix(&[1]).is_some());
     }
 
     #[test]

@@ -187,3 +187,49 @@ fn generate_cached_serves_two_independent_callers_sharing_a_prefix() {
         model.repo_id
     );
 }
+
+#[test]
+fn controlled_generation_matches_cold_and_never_caches_an_abort() {
+    use mlex::generate::{FinishReason, GenerationControl};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for model in common::registry() {
+        let session = Session::load(&model.dir).unwrap();
+        let cancelled = AtomicBool::new(true);
+        let control = GenerationControl {
+            cancelled: Some(&cancelled),
+            snapshot: None,
+        };
+        let messages = [ChatMessage::user("Count to fifty in words.")];
+        let reply = session
+            .generate_controlled(&messages, None, greedy_opts(8), control, |_| panic!())
+            .unwrap();
+        assert_eq!(reply.finish_reason, FinishReason::Aborted);
+        assert_eq!(reply.usage.completion_tokens, 0);
+        cancelled.store(false, Ordering::Relaxed);
+        let reply = session
+            .generate_controlled(&messages, None, greedy_opts(8), control, |_| {
+                cancelled.store(true, Ordering::Relaxed);
+                true
+            })
+            .unwrap();
+        assert_eq!(reply.finish_reason, FinishReason::Aborted);
+        assert_eq!(reply.usage.completion_tokens, 1);
+        cancelled.store(false, Ordering::Relaxed);
+        let next = session
+            .generate_controlled(&messages, None, greedy_opts(4), control, |_| true)
+            .unwrap();
+        assert_eq!(next.usage.cached_tokens, 0);
+        let cold = session
+            .generate_cached(
+                &messages,
+                None,
+                GenerateOptions {
+                    prompt_cache: Some(false),
+                    ..greedy_opts(4)
+                },
+                |_| true,
+            )
+            .unwrap();
+        assert_eq!(next.text, cold.text);
+    }
+}

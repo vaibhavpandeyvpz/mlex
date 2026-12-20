@@ -1,6 +1,7 @@
 #![deny(clippy::all)]
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use napi::bindgen_prelude::*;
@@ -8,7 +9,7 @@ use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
 use serde_json::Value as JsonValue;
 
-use mlex::generate::{FinishReason, GenerateOptions, Session};
+use mlex::generate::{FinishReason, GenerateOptions, GenerationControl, Session};
 use mlex::prompt_cache::PromptCacheConfig;
 use mlex::sampling::SamplingConfig;
 use mlex::tokenizer::{AudioContent, ChatMessage, ContentPart, ImageContent, VideoContent};
@@ -165,6 +166,8 @@ pub struct JsGenerateOptions {
     /// default); `false` runs the call fully cold and leaves the pool
     /// untouched.
     pub prompt_cache: Option<bool>,
+    /// Private .mlexkv file for this conversation. Requires prompt caching.
+    pub snapshot_path: Option<String>,
 }
 
 impl JsGenerateOptions {
@@ -244,13 +247,19 @@ pub struct JsPromptCacheConfig {
     /// Prompts shorter than this many tokens are never cached (not worth
     /// occupying a pool slot to save re-running a trivially short prefix).
     pub min_cacheable_tokens: Option<u32>,
+    /// Logical KV and token budget in bytes, excluding model weights.
+    pub max_bytes: Option<i64>,
 }
 
 impl JsPromptCacheConfig {
     fn into_core(self) -> PromptCacheConfig {
         let defaults = PromptCacheConfig::default();
         PromptCacheConfig {
-            max_entries: self.max_entries.map(|v| v as usize).unwrap_or(defaults.max_entries),
+            max_bytes: self.max_bytes.map(|v| v.max(0) as usize),
+            max_entries: self
+                .max_entries
+                .map(|v| v as usize)
+                .unwrap_or(defaults.max_entries),
             ttl: self
                 .ttl_seconds
                 .map(|v| std::time::Duration::from_secs(v as u64))
@@ -260,6 +269,26 @@ impl JsPromptCacheConfig {
                 .map(|v| v as usize)
                 .unwrap_or(defaults.min_cacheable_tokens),
         }
+    }
+}
+
+/// Per-request cancellation flag. The JS entry point wires it to AbortSignal.
+#[napi]
+#[derive(Default)]
+pub struct CancelToken {
+    flag: Arc<AtomicBool>,
+}
+
+#[napi]
+impl CancelToken {
+    #[napi(constructor)]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[napi]
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::Relaxed);
     }
 }
 
@@ -305,7 +334,10 @@ impl MlexModel {
     /// prompt-cache pool (max entries / idle TTL / minimum-cacheable-tokens
     /// gate); omit it to keep the defaults.
     #[napi(factory)]
-    pub async fn load(model_path: String, prompt_cache: Option<JsPromptCacheConfig>) -> Result<Self> {
+    pub async fn load(
+        model_path: String,
+        prompt_cache: Option<JsPromptCacheConfig>,
+    ) -> Result<Self> {
         let cache_config = prompt_cache.unwrap_or_default().into_core();
         let session = napi::bindgen_prelude::spawn_blocking(move || {
             Session::load_with_cache_config(&PathBuf::from(model_path), cache_config)
@@ -339,7 +371,19 @@ impl MlexModel {
         messages: Vec<JsChatMessage>,
         options: Option<JsGenerateOptions>,
         on_token: Option<ThreadsafeFunction<JsToken, ()>>,
+        cancel: Option<&CancelToken>,
     ) -> Result<JsGenerateResult> {
+        let flag = cancel.map(|c| Arc::clone(&c.flag));
+        let snapshot = options
+            .as_ref()
+            .and_then(|o| o.snapshot_path.as_ref())
+            .map(PathBuf::from);
+        if snapshot
+            .as_ref()
+            .is_some_and(|p| p.extension().is_none_or(|ext| ext != "mlexkv"))
+        {
+            return Err(Error::from_reason("snapshotPath must end in .mlexkv"));
+        }
         let (tools, core_options) = options
             .map(JsGenerateOptions::into_parts)
             .transpose()?
@@ -352,21 +396,31 @@ impl MlexModel {
             .collect::<Result<_>>()?;
 
         let reply = napi::bindgen_prelude::spawn_blocking(move || {
+            let control = GenerationControl {
+                cancelled: flag.as_deref(),
+                snapshot: snapshot.as_deref(),
+            };
             session
-                .generate_cached(&core_messages, tools.as_deref(), core_options, |tok| {
-                    if let Some(cb) = &on_token {
-                        cb.call(
-                            Ok(JsToken {
-                                id: tok.id,
-                                text: tok.text,
-                                finished: tok.finished,
-                                kind: token_kind_str(tok.kind).to_string(),
-                            }),
-                            ThreadsafeFunctionCallMode::NonBlocking,
-                        );
-                    }
-                    true
-                })
+                .generate_controlled(
+                    &core_messages,
+                    tools.as_deref(),
+                    core_options,
+                    control,
+                    |tok| {
+                        if let Some(cb) = &on_token {
+                            cb.call(
+                                Ok(JsToken {
+                                    id: tok.id,
+                                    text: tok.text,
+                                    finished: tok.finished,
+                                    kind: token_kind_str(tok.kind).to_string(),
+                                }),
+                                ThreadsafeFunctionCallMode::NonBlocking,
+                            );
+                        }
+                        true
+                    },
+                )
                 .map_err(|e| Error::from_reason(e.to_string()))
         })
         .await
@@ -415,8 +469,7 @@ pub struct JsGenerateResult {
     /// Anthropic's `stop_reason`: `"stop"` (the model emitted an
     /// end-of-sequence token - a natural end of turn), `"length"`
     /// (`options.maxTokens` was exhausted), `"toolCalls"` (the reply
-    /// issued one or more tool calls), or `"aborted"` (the `onToken`
-    /// callback stopped generation early).
+    /// issued one or more tool calls), or `"aborted"` (cancelled).
     pub finish_reason: String,
 }
 
