@@ -93,6 +93,24 @@ jobs:
         working-directory: packages/node
         run: npm run build
 
+      - name: Verify npm package contents
+        working-directory: packages/node
+        run: |
+          npm pack --dry-run --json > "$RUNNER_TEMP/packed-files.json"
+          node --input-type=commonjs <<'NODE'
+          const { files } = require(process.env.RUNNER_TEMP + "/packed-files.json")[0];
+          for (const name of ["client.js", "client.d.ts", "index.js", "index.d.ts",
+                              "mlex.js.darwin-arm64.node", "mlx.metallib"]) {
+            if (!files.some(file => file.path === name && file.size > 0)) {
+              throw new Error("Missing package file: " + name);
+            }
+          }
+          const { MlexModel, CancelToken } = require("./index.js");
+          if (typeof MlexModel.load !== "function" || typeof CancelToken !== "function") {
+            throw new Error("Invalid native addon");
+          }
+          NODE
+
       - name: Publish to npm
         working-directory: packages/node
         run: npm publish --access public
