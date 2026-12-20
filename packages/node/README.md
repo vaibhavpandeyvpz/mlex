@@ -266,7 +266,7 @@ interface JsToken {
 interface JsTool {
   name: string;
   description?: string;
-  parameters: Record<string, unknown> | boolean; // JSON Schema
+  parameters: object | boolean; // JSON Schema
 }
 
 interface JsToolCall {

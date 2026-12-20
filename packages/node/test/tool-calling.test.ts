@@ -2,7 +2,18 @@ import { describe, expect, it } from "vitest";
 import { MlexModel } from "../client.js";
 import { registry } from "./models.js";
 
-const weatherTool = {
+// JSON Schema libraries commonly expose interfaces without index signatures.
+interface WeatherSchema {
+  type: "object";
+  properties: { location: { type: "string"; description: string } };
+  required: string[];
+}
+
+const weatherTool: {
+  name: string;
+  description: string;
+  parameters: WeatherSchema;
+} = {
   name: "get_weather",
   description: "Get the current weather for a location",
   parameters: {

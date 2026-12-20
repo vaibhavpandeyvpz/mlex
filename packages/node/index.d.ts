@@ -232,7 +232,7 @@ export interface JsTool {
    * JSON Schema for the function's arguments (e.g.
    * `{ type: "object", properties: {...} }`).
    */
-  parameters: Record<string, unknown> | boolean
+  parameters: object | boolean
 }
 
 /** A parsed tool call recovered from model output. */
@@ -252,7 +252,7 @@ export interface JsUsage {
   promptTokens: number
   /**
    * How many of `promptTokens` were served from the internal
-   * prompt-cache pool (an exact-prefix hit) rather than run through
+   * prompt-cache pool or a matching disk snapshot rather than run through
    * the model this call.
    */
   cachedTokens: number

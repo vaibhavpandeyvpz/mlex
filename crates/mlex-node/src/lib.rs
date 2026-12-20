@@ -89,7 +89,7 @@ pub struct JsTool {
     pub description: Option<String>,
     /// JSON Schema for the function's arguments (e.g.
     /// `{ type: "object", properties: {...} }`).
-    #[napi(ts_type = "Record<string, unknown> | boolean")]
+    #[napi(ts_type = "object | boolean")]
     pub parameters: JsonValue,
 }
 
@@ -479,7 +479,7 @@ pub struct JsUsage {
     /// of `cachedTokens` and however many had to be freshly computed).
     pub prompt_tokens: u32,
     /// How many of `promptTokens` were served from the internal
-    /// prompt-cache pool (an exact-prefix hit) rather than run through
+    /// prompt-cache pool or a matching disk snapshot rather than run through
     /// the model this call.
     pub cached_tokens: u32,
     /// Tokens generated in this call's reply.
