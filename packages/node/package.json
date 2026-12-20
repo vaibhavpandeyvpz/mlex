@@ -40,7 +40,7 @@
   },
   "scripts": {
     "build": "napi build --platform --release --manifest-path ../../crates/mlex-node/Cargo.toml --output-dir . --js index.js --dts index.d.ts && node copy-metallib.mjs",
-    "build:debug": "napi build --platform --manifest-path ../../crates/mlex-node/Cargo.toml --output-dir . --js index.js --dts index.d.ts && node copy-metallib.mjs",
+    "build:debug": "napi build --platform --manifest-path ../../crates/mlex-node/Cargo.toml --output-dir . --js index.js --dts index.d.ts && node copy-metallib.mjs debug",
     "pretest": "tsc --noEmit --skipLibCheck false",
     "test": "vitest run",
     "test:watch": "vitest",

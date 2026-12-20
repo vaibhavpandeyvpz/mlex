@@ -538,7 +538,8 @@ first published `mlex.js` (0.1.0) omitted the metallib and every load
 failed with "Failed to load the default metallib" on machines without a
 local build tree. `packages/node/copy-metallib.mjs` (chained into both
 `npm run build` variants) copies the freshest
-`target/**/build/mlex-*/out/lib/mlx.metallib` into the package directory,
+`out/lib/mlx.metallib` from the selected profile's `build/mlex/<hash>`
+or `build/mlex-<hash>` into the package directory,
 and `package.json`'s `files` includes `*.metallib`. Don't remove either
 half.
 
